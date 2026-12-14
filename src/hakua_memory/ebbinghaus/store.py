@@ -1228,6 +1228,84 @@ class EbbinghausMemoryStore:
         )
         return result.results
 
+    def recall_explain(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        min_score: float = 0.12,
+        include_archived: bool = False,
+    ) -> dict:
+        """Recall with a funnel report: where candidates died.
+
+        Mirrors the operational need to distinguish 'nothing stored'
+        (candidates=0), 'stored but filtered by state/scope' (candidates >
+        survivors), and 'scored but below min_score' (survivors > scored).
+        Each stage is counted without changing retrieval semantics.
+        """
+        query = _normalize_text(query)
+        if not query:
+            return {
+                "query": query,
+                "outcome": "miss",
+                "funnel": {
+                    "total_rows": 0,
+                    "state_survivors": 0,
+                    "scored": 0,
+                    "returned": 0,
+                },
+                "min_score": min_score,
+                "results": [],
+            }
+        rows = self._conn.execute("SELECT * FROM memories").fetchall()
+        query_counts = _cue_counts(query)
+        query_lower = query.lower()
+        scored = 0
+        below_min = 0
+        state_survivors = 0
+        for row in rows:
+            state = str(row["state"] or "active")
+            access_state = str(row["access_state"] or "accessible")
+            belief_status = str(row["belief_status"] or "current")
+            if state != "active" and not include_archived:
+                continue
+            if include_archived and state not in {"active", "archived"}:
+                continue
+            if state == "active" and access_state not in {"accessible", "reactivated"}:
+                continue
+            if (
+                state == "archived"
+                and access_state not in {"accessible", "reactivated", "latent"}
+            ):
+                continue
+            if belief_status not in {"current", "context_dependent"}:
+                continue
+            state_survivors += 1
+            score = self._score_row_against_query(
+                row, query_counts=query_counts, query_lower=query_lower, query=query
+            )
+            if score is None:
+                continue
+            scored += 1
+            if score < min_score:
+                below_min += 1
+        results = self.recall(
+            query, limit=limit, min_score=min_score, include_archived=include_archived
+        )
+        return {
+            "query": query,
+            "outcome": "hit" if results else "miss",
+            "funnel": {
+                "total_rows": len(rows),
+                "state_survivors": state_survivors,
+                "scored": scored,
+                "below_min_score": below_min,
+                "returned": len(results),
+            },
+            "min_score": min_score,
+            "results": results,
+        }
+
     def recall_with_experience(
         self,
         query: str,
