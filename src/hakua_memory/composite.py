@@ -9,6 +9,7 @@ from uuid import UUID
 
 from hakua_memory.ebbinghaus.store import EbbinghausMemoryStore
 from hakua_memory.obsidian import write_diary
+from hakua_memory.semantic_graph.coverage import audit_embedding_coverage
 from hakua_memory.semantic_graph.embedding.base import EmbeddingBackend
 from hakua_memory.semantic_graph.retrieval import (
     SearchDiagnostics,
@@ -446,6 +447,9 @@ class CompositeMemory:
             "ebbinghaus": self.ebbinghaus.stats(),
             "semantic_graph": self.semantic.get_status_counts(),
         }
+        result["semantic_graph"]["embedding_coverage"] = audit_embedding_coverage(
+            self.semantic
+        )
         if self._documents is not None:
             result["rag"] = self._documents.stats()
         elif self._enable_rag:
