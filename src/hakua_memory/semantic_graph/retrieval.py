@@ -124,6 +124,23 @@ def _eligible_nodes(store: Any, *, statuses: list[str], node_types: Optional[lis
     return filtered
 
 
+class SearchDiagnostics(dict[str, Any]):
+    """Retrieval-path diagnostics carried alongside search results.
+
+    Motivated by operational failures seen in other memory systems where an
+    embedding path degrades silently and lexical fallback keeps results
+    non-empty, so "results exist" reads as "everything works". Every hybrid
+    and speculative search now reports which path answered, whether the
+    embedding backend was healthy, and how lexical candidates fared.
+    """
+
+    __slots__ = ()
+
+
+def _new_diagnostics() -> SearchDiagnostics:
+    return SearchDiagnostics()
+
+
 def hybrid_search_and_rank(
     store: Any,
     query: str,
@@ -138,11 +155,17 @@ def hybrid_search_and_rank(
     authorities: Optional[list[str]] = None,
     run_id: Optional[str] = None,
     lexical_results: Optional[list[dict[str, Any]]] = None,
+    diagnostics: Optional[SearchDiagnostics] = None,
 ) -> list[dict[str, Any]]:
     """Fuse lexical candidates with exact dense candidates (read-only).
 
     Pass ``lexical_results`` to reuse a prior draft lexical pass (speculative verify).
+    Pass ``diagnostics`` to receive retrieval-path health information: the
+    answering path (``lexical_fallback`` or ``hybrid``), embedding backend
+    state (``ok`` / reasons it was skipped), candidate counts, and the
+    embedding error string when the dense path failed.
     """
+    diag = diagnostics if diagnostics is not None else _new_diagnostics()
     lexical = (
         list(lexical_results)
         if lexical_results is not None
@@ -158,12 +181,23 @@ def hybrid_search_and_rank(
             run_id=run_id,
         )
     )
+    diag["lexical_candidates"] = len(lexical)
     if (
         not embedding_enabled
         or backend is None
         or not backend.available()
         or top_k <= 0
     ):
+        if not embedding_enabled:
+            reason = "embedding_disabled"
+        elif backend is None:
+            reason = "no_backend"
+        elif top_k <= 0:
+            reason = "top_k_non_positive"
+        else:
+            reason = "backend_unavailable"
+        diag["retrieval_path"] = "lexical_fallback"
+        diag["embedding"] = {"status": "skipped", "reason": reason}
         return lexical
     active_statuses = statuses or ["asserted", "accepted"]
     try:
@@ -178,7 +212,10 @@ def hybrid_search_and_rank(
             run_id=run_id,
             limit=max(1000, top_k),
         )
+        diag["dense_eligible_nodes"] = len(eligible)
         if not eligible:
+            diag["retrieval_path"] = "lexical_fallback"
+            diag["embedding"] = {"status": "ok", "reason": "no_eligible_nodes"}
             return lexical
         hashes = {
             str(row["node_id"]): source_text_hash(serialize_embedding_node(row))
@@ -191,7 +228,10 @@ def hybrid_search_and_rank(
             node_ids=list(hashes),
             expected_source_hashes=hashes,
         )
+        diag["dense_candidates"] = len(dense_rows)
         if not dense_rows:
+            diag["retrieval_path"] = "lexical_fallback"
+            diag["embedding"] = {"status": "ok", "reason": "no_dense_hits"}
             return lexical
         lexical_ids = [str(row["node_id"]) for row in lexical]
         dense_ids = [str(row["node_id"]) for row in dense_rows]
@@ -217,8 +257,21 @@ def hybrid_search_and_rank(
                 source_count=candidate.source_count,
             )
             results.append(enriched)
-        return results or lexical
-    except (EmbeddingBackendError, EmbeddingVectorError, KeyError, ValueError):
+        if results:
+            diag["retrieval_path"] = "hybrid"
+            diag["embedding"] = {"status": "ok", "reason": ""}
+            diag["fused_results"] = len(results)
+            return results
+        diag["retrieval_path"] = "lexical_fallback"
+        diag["embedding"] = {"status": "ok", "reason": "fusion_yielded_nothing"}
+        return lexical
+    except (EmbeddingBackendError, EmbeddingVectorError, KeyError, ValueError) as exc:
+        diag["retrieval_path"] = "lexical_fallback"
+        diag["embedding"] = {
+            "status": "error",
+            "reason": "embed_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
         return lexical
 
 
@@ -252,6 +305,7 @@ def speculative_hybrid_search_and_rank(
     subtypes: Optional[list[str]] = None,
     authorities: Optional[list[str]] = None,
     run_id: Optional[str] = None,
+    diagnostics: Optional[SearchDiagnostics] = None,
 ) -> list[dict[str, Any]]:
     """Draft with lexical retrieval; verify with dense hybrid only when uncertain.
 
@@ -264,7 +318,11 @@ def speculative_hybrid_search_and_rank(
     uniform confidence/salience corpora). Otherwise fall through to hybrid verify
     while reusing the draft lexical results. Systems-level draft/verify — not
     token-level speculative decoding.
+
+    Pass ``diagnostics`` to additionally receive the speculative decision
+    (``speculative_path``) and the lexical gate measurements.
     """
+    diag = diagnostics if diagnostics is not None else _new_diagnostics()
     lexical = search_and_rank(
         store,
         query,
@@ -276,27 +334,47 @@ def speculative_hybrid_search_and_rank(
         authorities=authorities,
         run_id=run_id,
     )
+    diag["lexical_candidates"] = len(lexical)
     if (
         not embedding_enabled
         or backend is None
         or not backend.available()
         or top_k <= 0
     ):
+        if not embedding_enabled:
+            reason = "embedding_disabled"
+        elif backend is None:
+            reason = "no_backend"
+        elif top_k <= 0:
+            reason = "top_k_non_positive"
+        else:
+            reason = "backend_unavailable"
+        diag["retrieval_path"] = "lexical_only"
+        diag["embedding"] = {"status": "skipped", "reason": reason}
         return lexical
 
     top_score = float(lexical[0].get("final_score") or 0.0) if lexical else 0.0
     margin = lexical_margin(lexical)
+    diag["speculative_gate"] = {
+        "top_score": top_score,
+        "margin": margin,
+        "min_top_score": min_top_score,
+        "margin_threshold": margin_threshold,
+    }
     early_accept = (
         bool(lexical)
         and top_score >= min_top_score
         and margin >= margin_threshold
     )
+    diag["speculative_early_accept"] = early_accept
     if early_accept:
         accepted = [dict(row) for row in lexical]
         for row in accepted:
             row["speculative_path"] = "lexical_early_accept"
             row["lexical_margin"] = margin
             row["lexical_top_score"] = top_score
+        diag["retrieval_path"] = "lexical_early_accept"
+        diag["embedding"] = {"status": "skipped", "reason": "early_accept"}
         return accepted
 
     verified = hybrid_search_and_rank(
@@ -312,6 +390,7 @@ def speculative_hybrid_search_and_rank(
         authorities=authorities,
         run_id=run_id,
         lexical_results=lexical,
+        diagnostics=diag,
     )
     for row in verified:
         row["speculative_path"] = "hybrid_verify"

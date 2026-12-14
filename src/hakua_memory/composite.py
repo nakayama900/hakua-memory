@@ -11,6 +11,7 @@ from hakua_memory.ebbinghaus.store import EbbinghausMemoryStore
 from hakua_memory.obsidian import write_diary
 from hakua_memory.semantic_graph.embedding.base import EmbeddingBackend
 from hakua_memory.semantic_graph.retrieval import (
+    SearchDiagnostics,
     hybrid_search_and_rank,
     speculative_hybrid_search_and_rank,
 )
@@ -200,6 +201,46 @@ class CompositeMemory:
             backend=backend,
             top_k=top_k,
         )
+
+    def search_with_diagnostics(
+        self,
+        query: str,
+        *,
+        top_k: int = 8,
+        backend: Optional[EmbeddingBackend] = None,
+        speculative: bool = False,
+        margin_threshold: float = 0.0,
+        min_top_score: float = 0.55,
+    ) -> tuple[list[dict[str, Any]], SearchDiagnostics]:
+        """Search and return retrieval-path diagnostics alongside the results.
+
+        The diagnostics dict reports which path answered
+        (``lexical_fallback`` / ``lexical_early_accept`` / ``hybrid``),
+        whether the embedding backend ran, was skipped (and why), or errored
+        (with the exception text), plus candidate counts at each funnel
+        stage. Use this whenever "results came back" must not be mistaken
+        for "the embedding path is healthy".
+        """
+        diagnostics: SearchDiagnostics = SearchDiagnostics()
+        if speculative and backend is not None:
+            results = speculative_hybrid_search_and_rank(
+                self.semantic,
+                query,
+                backend=backend,
+                top_k=top_k,
+                margin_threshold=margin_threshold,
+                min_top_score=min_top_score,
+                diagnostics=diagnostics,
+            )
+        else:
+            results = hybrid_search_and_rank(
+                self.semantic,
+                query,
+                backend=backend,
+                top_k=top_k,
+                diagnostics=diagnostics,
+            )
+        return results, diagnostics
 
     # ── RAG methods ─────────────────────────────────────────────────
 
