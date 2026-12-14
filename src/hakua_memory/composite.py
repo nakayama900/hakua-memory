@@ -293,10 +293,23 @@ class CompositeMemory:
         principal: str = "",
         document_type: str = "",
         department: str = "",
+        diagnostics: Optional[dict[str, Any]] = None,
     ) -> list[dict[str, Any]]:
-        """Search ingested documents with full-text search."""
+        """Search ingested documents with full-text search.
+
+        Pass ``diagnostics`` (a dict) to receive the retrieval-path report:
+        whether FTS answered or the LIKE fallback did (``retrieval_path``),
+        which terms were too short for the trigram index, and the hit count
+        before document-filter trimming. The store-level counters in stats()
+        are cumulative and per-process; per-call diagnostics distinguish a
+        healthy corpus from a degraded one at the moment of the query.
+        """
         from hakua_memory.rag.retrieval import search_chunks
 
+        fts_before = like_before = 0
+        if diagnostics is not None:
+            fts_before = self.documents.fts_hit_count
+            like_before = self.documents.like_fallback_count
         results = search_chunks(
             self.documents,
             query,
@@ -305,6 +318,24 @@ class CompositeMemory:
             document_type=document_type,
             department=department,
         )
+        if diagnostics is not None:
+            used_fts = self.documents.fts_hit_count > fts_before
+            used_like = self.documents.like_fallback_count > like_before
+            terms = [t for t in query.split() if t]
+            if used_fts:
+                path = "fts"
+            elif used_like:
+                path = "like_fallback"
+            elif not terms:
+                path = "empty_query"
+            else:
+                path = "no_hits"
+            diagnostics["retrieval_path"] = path
+            diagnostics["fts_terms"] = [t for t in terms if len(t) >= 3]
+            diagnostics["short_terms_skipped_by_fts"] = [
+                t for t in terms if len(t) < 3
+            ]
+            diagnostics["hits"] = len(results)
         return [r.to_dict() for r in results]
 
     def render_citations(
