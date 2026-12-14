@@ -439,6 +439,20 @@ The integration path can be exercised with a temporary directory and the determi
 4. sleep-cycle processing; and
 5. Obsidian diary export.
 
+### Observability proof harness
+
+The observability additions (search diagnostics, embedding coverage audit,
+RAG fallback diagnostics, recall funnel) ship with a deterministic end-to-end
+proof that needs no GGUF model and no network:
+
+```bash
+python scripts/proof_observability.py
+```
+
+It plants known ground truth (5 embedded nodes out of 12, a broken backend,
+a short CJK term, an empty store) and asserts each feature reports what was
+planted — 16 checks, exit code 0 on success.
+
 ## Design notes
 
 - SQLite is the persistence boundary; generated databases should normally remain outside the repository.
